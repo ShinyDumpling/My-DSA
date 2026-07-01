@@ -3228,6 +3228,7 @@ class GeminiAnalyzer:
 
         # 添加筹码分布数据
         if 'chip' in context:
+            logger.info(f"[筹码分布-Prompt] 筹码数据可用: profit_ratio={context['chip'].get('profit_ratio')}, avg_cost={context['chip'].get('avg_cost')}")
             chip = context['chip']
             profit_ratio = chip.get('profit_ratio', 0)
             prompt += f"""

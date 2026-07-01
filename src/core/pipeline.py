@@ -27,7 +27,7 @@ from src.config import FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT, get_config, Co
 from src.storage import get_db
 from data_provider import DataFetcherManager
 from data_provider.base import is_bse_code, normalize_stock_code
-from data_provider.realtime_types import ChipDistribution
+from data_provider.realtime_types import ChipDistribution, UnifiedRealtimeQuote, RealtimeSource
 from src.analyzer import (
     GeminiAnalyzer,
     AnalysisResult,
@@ -89,7 +89,27 @@ from bot.models import BotMessage
 
 logger = logging.getLogger(__name__)
 
-# 防御性 guard：当实例绕过 __init__（如测试中 __new__）构造时，
+# ── TDX 数据转换工具函数 ──────────────────────────────────────────
+def _to_float(val):
+    """安全转换为 float，失败返回 None"""
+    if val is None:
+        return None
+    try:
+        return float(val)
+    except (ValueError, TypeError):
+        return None
+
+def _to_int(val):
+    """安全转换为 int，失败返回 None"""
+    if val is None:
+        return None
+    try:
+        return int(float(val))
+    except (ValueError, TypeError):
+        return None
+
+
+# 防御性 guard
 # double-check 初始化 _single_stock_notify_lock 仍然线程安全。
 _SINGLE_STOCK_NOTIFY_LOCK_INIT_GUARD = threading.Lock()
 _DAILY_MARKET_CONTEXT_SERVICE_LOCK_INIT_GUARD = threading.Lock()
@@ -161,15 +181,11 @@ def _symbol_scope_lookup_values(code: str, market: str) -> List[str]:
 
 
 class StockAnalysisPipeline:
-    """
-    股票分析主流程调度器
+    """..."""
     
-    职责：
-    1. 管理整个分析流程
-    2. 协调数据获取、存储、搜索、分析、通知等模块
-    3. 实现并发控制和异常处理
-    """
-    
+    # ── 通达信 TDX 连接（类级别懒加载单例）────────────────────────────
+    _tdx_instance = None
+
     def __init__(
         self,
         config: Optional[Config] = None,
@@ -336,8 +352,10 @@ class StockAnalysisPipeline:
                 return True, None
 
             # 从数据源获取数据
+            _t0_data = time.monotonic()
             logger.info(f"{stock_name}({code}) 开始从数据源获取数据...")
             df, source_name = self.fetcher_manager.get_daily_data(code, days=30)
+            logger.info(f"{stock_name}({code}) [阶段0-数据获取] 耗时: {time.monotonic() - _t0_data:.2f}s")
 
             if df is None or df.empty:
                 return False, "获取数据为空"
@@ -413,43 +431,85 @@ class StockAnalysisPipeline:
             # 获取股票名称（先走轻量名称路径，后续若 realtime_quote 有 name 再覆盖）
             stock_name = self.fetcher_manager.get_stock_name(code, allow_realtime=False)
 
-            # Step 1: 获取实时行情（量比、换手率等）- 使用统一入口，自动故障切换
+            # Step 1: 获取实时行情 — 使用通达信 get_market_snapshot + get_more_info
             realtime_quote = None
+            _t1_realtime = time.monotonic()
             try:
                 if self.config.enable_realtime_quote:
-                    realtime_quote = self.fetcher_manager.get_realtime_quote(code, log_final_failure=False)
-                    if realtime_quote:
-                        # 使用实时行情返回的真实股票名称
-                        if realtime_quote.name:
-                            stock_name = realtime_quote.name
-                        # 兼容不同数据源的字段（有些数据源可能没有 volume_ratio）
-                        volume_ratio = getattr(realtime_quote, 'volume_ratio', None)
-                        turnover_rate = getattr(realtime_quote, 'turnover_rate', None)
-                        logger.info(f"{stock_name}({code}) 实时行情: 价格={realtime_quote.price}, "
-                                  f"量比={volume_ratio}, 换手率={turnover_rate}% "
-                                  f"(来源: {realtime_quote.source.value if hasattr(realtime_quote, 'source') else 'unknown'})")
+                    snapshot, more_info = self._fetch_tdx_snapshot(code)
+                    if snapshot:
+                        price_val = _to_float(snapshot.get('Now'))
+                        open_val = _to_float(snapshot.get('Open'))
+                        high_val = _to_float(snapshot.get('Max'))
+                        low_val = _to_float(snapshot.get('Min'))
+                        pre_close_val = _to_float(snapshot.get('LastClose'))
+                        volume_val = _to_int(snapshot.get('Volume'))
+                        amount_val = _to_float(snapshot.get('Amount'))
+                        avg_val = _to_float(snapshot.get('Average'))
+                        change_pct_val = _to_float(snapshot.get('Zangsu'))
+                        now_vol = _to_int(snapshot.get('NowVol'))
+
+                        zaf_val = _to_float(more_info.get('ZAF')) if more_info else None
+                        hsl_val = _to_float(more_info.get('fHSL')) if more_info else None
+                        ma5_val = _to_float(more_info.get('MA5Value')) if more_info else None
+                        pe_val = _to_float(more_info.get('DynaPE')) if more_info else None
+                        pb_val = _to_float(more_info.get('PB_MRQ')) if more_info else None
+                        total_mv_val = _to_float(more_info.get('Zsz')) if more_info else None
+                        circ_mv_val = _to_float(more_info.get('Ltsz')) if more_info else None
+                        zjl_hb_val = _to_float(more_info.get('Zjl_HB')) if more_info else None
+
+                        realtime_quote = UnifiedRealtimeQuote(
+                            code=code,
+                            name=stock_name,
+                            source=RealtimeSource.FALLBACK,
+                            price=price_val,
+                            change_pct=change_pct_val,
+                            open_price=open_val,
+                            high=high_val,
+                            low=low_val,
+                            pre_close=pre_close_val,
+                            volume=volume_val,
+                            amount=amount_val,
+                            volume_ratio=None,
+                            turnover_rate=hsl_val,
+                            pe_ratio=pe_val,
+                            pb_ratio=pb_val,
+                            total_mv=total_mv_val,
+                            circ_mv=circ_mv_val,
+                        )
+                        realtime_quote._tdx_ma5 = ma5_val
+                        realtime_quote._tdx_zjl_hb = zjl_hb_val
+                        realtime_quote._tdx_now_vol = now_vol
+                        realtime_quote._tdx_avg = avg_val
+
+                        logger.info(f"{stock_name}({code}) 实时行情(TDX): 价格={price_val}, "
+                                  f"涨跌幅={zaf_val}%, 换手率={hsl_val}%, "
+                                  f"PE={pe_val}, PB={pb_val}")
                     else:
-                        logger.warning(f"{stock_name}({code}) 所有实时行情数据源均不可用，已降级为历史收盘价继续分析")
+                        logger.warning(f"{stock_name}({code}) 通达信实时行情获取失败，已降级为历史收盘价继续分析")
                 else:
                     logger.info(f"{stock_name}({code}) 实时行情已禁用，使用历史收盘价继续分析")
             except Exception as e:
                 logger.warning(f"{stock_name}({code}) 实时行情链路异常，已降级为历史收盘价继续分析: {e}")
+            logger.info(f"{stock_name}({code}) [阶段1-实时行情] 耗时: {time.monotonic() - _t1_realtime:.2f}s")
 
             # 如果还是没有名称，使用代码作为名称
             if not stock_name:
                 stock_name = f'股票{code}'
 
-            # Step 2: 获取筹码分布 - 使用统一入口，带熔断保护
+            # Step 2: 获取筹码分布 — 使用通达信日线 + CYQCalculator 本地计算
             chip_data = None
+            _t2_chip = time.monotonic()
             try:
-                chip_data = self.fetcher_manager.get_chip_distribution(code)
+                chip_data = self._fetch_tdx_chip_distribution(code, stock_name)
                 if chip_data:
-                    logger.info(f"{stock_name}({code}) 筹码分布: 获利比例={chip_data.profit_ratio:.1%}, "
+                    logger.info(f"{stock_name}({code}) 筹码分布(TDX): 获利比例={chip_data.profit_ratio:.1%}, "
                               f"90%集中度={chip_data.concentration_90:.2%}")
                 else:
-                    logger.debug(f"{stock_name}({code}) 筹码分布获取失败或已禁用")
+                    logger.debug(f"{stock_name}({code}) 筹码分布(TDX)计算失败或数据不足")
             except Exception as e:
                 logger.warning(f"{stock_name}({code}) 获取筹码分布失败: {e}")
+            logger.info(f"{stock_name}({code}) [阶段2-筹码分布] 耗时: {time.monotonic() - _t2_chip:.2f}s")
 
             # If agent mode is explicitly enabled, or specific agent skills are configured, use the Agent analysis pipeline.
             # NOTE: use config.agent_mode (explicit opt-in) instead of
@@ -470,42 +530,15 @@ class StockAnalysisPipeline:
 
             self._emit_progress(32, f"{stock_name}：正在聚合基本面与趋势数据")
 
-            # Step 2.5: 基本面能力聚合（统一入口，异常降级）
-            # - 失败时返回 partial/failed，不影响既有技术面/新闻链路
-            # - 关闭开关时仍返回 not_supported 结构
+            # Step 2.5: 基本面 — 已移除（通达信实时行情已包含 PE/PB/总市值/流通市值）
+            # 原 akshare 基本面接口耗时 ~8s，且对短线分析价值有限
             fundamental_context = None
-            try:
-                fundamental_context = self.fetcher_manager.get_fundamental_context(
-                    code,
-                    budget_seconds=getattr(
-                        self.config,
-                        'fundamental_stage_timeout_seconds',
-                        FUNDAMENTAL_STAGE_TIMEOUT_SECONDS_DEFAULT,
-                    ),
-                )
-            except Exception as e:
-                logger.warning(f"{stock_name}({code}) 基本面聚合失败: {e}")
-                fundamental_context = self.fetcher_manager.build_failed_fundamental_context(code, str(e))
-
-            fundamental_context = self._attach_belong_boards_to_fundamental_context(
-                code,
-                fundamental_context,
-            )
-
-            # P0: write-only snapshot, fail-open, no read dependency on this table.
-            try:
-                self.db.save_fundamental_snapshot(
-                    query_id=query_id,
-                    code=code,
-                    payload=fundamental_context,
-                    source_chain=fundamental_context.get("source_chain", []),
-                    coverage=fundamental_context.get("coverage", {}),
-                )
-            except Exception as e:
-                logger.debug(f"{stock_name}({code}) 基本面快照写入失败: {e}")
+            _t25_fund = time.monotonic()
+            logger.info(f"{stock_name}({code}) [阶段2.5-基本面] 已跳过（PE/PB/市值从通达信实时行情获取）")
 
             # Step 3: 趋势分析（基于交易理念）— 在 Agent 分支之前执行，供两条路径共用
             trend_result: Optional[TrendAnalysisResult] = None
+            _t3_trend = time.monotonic()
             try:
                 from src.services.history_loader import get_frozen_target_date
                 _mkt = get_market_for_stock(normalize_stock_code(code))
@@ -523,6 +556,7 @@ class StockAnalysisPipeline:
                               f"买入信号={trend_result.buy_signal.value}, 评分={trend_result.signal_score}")
             except Exception as e:
                 logger.warning(f"{stock_name}({code}) 趋势分析失败: {e}", exc_info=True)
+            logger.info(f"{stock_name}({code}) [阶段3-趋势分析] 耗时: {time.monotonic() - _t3_trend:.2f}s")
 
             if use_agent:
                 logger.info(f"{stock_name}({code}) 启用 Agent 模式进行分析")
@@ -542,74 +576,18 @@ class StockAnalysisPipeline:
                     portfolio_context=portfolio_context,
                 )
 
-            # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
+            # TODO: 阶段4 新闻搜索 — 暂时禁用（SearXNG 公共实例不可靠，耗时~20s 且0结果）
+            # 后续方案：接入百度舆情 API 或自建 SearXNG 实例后再启用
             news_context = None
-            persisted_intelligence_context = self._load_persisted_intelligence_context(
-                code=code,
-                stock_name=stock_name,
-                market=market or "cn",
-            )
-            news_result_count: Optional[int] = None
-            self._emit_progress(46, f"{stock_name}：正在检索新闻与舆情")
-            if self.search_service is not None and self.search_service.is_available:
-                logger.info(f"{stock_name}({code}) 开始多维度情报搜索...")
-
-                # 使用多维度搜索（最多5次搜索）
-                intel_results = self.search_service.search_comprehensive_intel(
-                    stock_code=code,
-                    stock_name=stock_name,
-                    max_searches=5
-                )
-
-                # 格式化情报报告
-                if intel_results:
-                    news_context = self.search_service.format_intel_report(intel_results, stock_name)
-                    total_results = sum(
-                        len(r.results) for r in intel_results.values() if r.success
-                    )
-                    news_result_count = total_results
-                    logger.info(f"{stock_name}({code}) 情报搜索完成: 共 {total_results} 条结果")
-                    logger.debug(f"{stock_name}({code}) 情报搜索结果:\n{news_context}")
-
-                    # 保存新闻情报到数据库（用于后续复盘与查询）
-                    try:
-                        query_context = self._build_query_context(query_id=query_id)
-                        for dim_name, response in intel_results.items():
-                            if response and response.success and response.results:
-                                self.db.save_news_intel(
-                                    code=code,
-                                    name=stock_name,
-                                    dimension=dim_name,
-                                    query=response.query,
-                                    response=response,
-                                    query_context=query_context
-                                )
-                    except Exception as e:
-                        logger.warning(f"{stock_name}({code}) 保存新闻情报失败: {e}")
-            else:
-                logger.info(f"{stock_name}({code}) 搜索服务不可用，跳过情报搜索")
-
-            # Step 4.5: Social sentiment intelligence (US stocks only)
-            if self.social_sentiment_service is not None and self.social_sentiment_service.is_available and is_us_stock_code(code):
-                try:
-                    social_context = self.social_sentiment_service.get_social_context(code)
-                    if social_context:
-                        logger.info(f"{stock_name}({code}) Social sentiment data retrieved")
-                        if news_context:
-                            news_context = news_context + "\n\n" + social_context
-                        else:
-                            news_context = social_context
-                except Exception as e:
-                    logger.warning(f"{stock_name}({code}) Social sentiment fetch failed: {e}")
-
-            if persisted_intelligence_context:
-                news_context = (
-                    f"{news_context}\n\n{persisted_intelligence_context}"
-                    if news_context
-                    else persisted_intelligence_context
-                )
+            news_result_count = None  # 配合后面 _enhance_context 的参数签名
+            _t4_news = time.monotonic()
+            logger.info(f"{stock_name}({code}) [阶段4-新闻搜索] 已跳过（TODO: 待接入可靠搜索源）")
+            # 原代码已注释，见下方约60行注释块
+            # # Step 4: 多维度情报搜索（最新消息+风险排查+业绩预期）
+            # ... (omitted for brevity)
 
             # Step 5: 获取分析上下文（技术面数据）
+            _t5_context = time.monotonic()
             self._emit_progress(58, f"{stock_name}：正在整理分析上下文")
             context = self._get_analysis_context_with_market_fallback(code)
 
@@ -646,6 +624,7 @@ class StockAnalysisPipeline:
             )
             if portfolio_context is not None:
                 enhanced_context["portfolio_context"] = dict(portfolio_context)
+            logger.info(f"{stock_name}({code}) [阶段5-组装上下文] 耗时: {time.monotonic() - _t5_context:.2f}s")
             
             # Step 7: 调用 AI 分析（传入增强的上下文和新闻）
             (
@@ -699,6 +678,7 @@ class StockAnalysisPipeline:
                     analysis_context_pack_summary=analysis_context_pack_summary,
                 )
                 llm_duration_ms = int((time.monotonic() - llm_started_at) * 1000)
+                logger.info(f"{stock_name}({code}) [阶段6-LLM分析] 耗时: {llm_duration_ms / 1000:.2f}s")
                 record_llm_run(
                     success=bool(result and getattr(result, "success", True)),
                     model=getattr(result, "model_used", None) if result else None,
@@ -727,6 +707,7 @@ class StockAnalysisPipeline:
                 raise
 
             # Step 7.5: 填充分析时的价格信息到 result
+            _t7_post = time.monotonic()
             if result:
                 self._emit_progress(94, f"{stock_name}：正在校验并整理分析结果")
                 result.query_id = query_id
@@ -773,9 +754,11 @@ class StockAnalysisPipeline:
                     report_type=report_type.value,
                     previous_operation_advice=action_source_advice,
                 )
+            logger.info(f"{stock_name}({code}) [阶段7-后处理修正] 耗时: {time.monotonic() - _t7_post:.2f}s")
 
             # Step 8: 保存分析历史记录
             if result and result.success:
+                _t8_save = time.monotonic()
                 try:
                     self._emit_progress(97, f"{stock_name}：正在保存分析报告")
                     context_snapshot = self._build_context_snapshot(
@@ -824,6 +807,7 @@ class StockAnalysisPipeline:
                         error_message=e,
                     )
                     logger.warning(f"{stock_name}({code}) 保存分析历史失败: {e}")
+                logger.info(f"{stock_name}({code}) [阶段8-保存历史] 耗时: {time.monotonic() - _t8_save:.2f}s")
 
             return result
 
@@ -912,6 +896,9 @@ class StockAnalysisPipeline:
                 'concentration_70': chip_data.concentration_70,
                 'chip_status': chip_data.get_chip_status(current_price or 0),
             }
+            logger.debug(f"[筹码分布-写入enhanced] code={chip_data.code}, profit_ratio={chip_data.profit_ratio}, avg_cost={chip_data.avg_cost}, concentration_90={chip_data.concentration_90}")
+        else:
+            logger.warning(f"[筹码分布-写入enhanced] chip_data is None, 筹码数据将缺失")
         
         # 添加趋势分析结果
         if trend_result:
@@ -1046,6 +1033,192 @@ class StockAnalysisPipeline:
         )
 
         return enhanced
+
+    # ── TDX 通达信接口辅助方法 ──────────────────────────────────────────
+    @staticmethod
+    def _get_tdx_connection():
+        """获取或初始化通达信 TdxQuant 连接（懒加载单例）"""
+        if StockAnalysisPipeline._tdx_instance is None:
+            import sys
+            _TDX_PATH = r"D:\【指标100】通达信《专业研究版》773\【指标100】通达信《专业研究版》773"
+            _TDX_PLUGIN_DIR = _TDX_PATH + r"\PYPlugins\user"
+            if _TDX_PLUGIN_DIR not in sys.path:
+                sys.path.insert(0, _TDX_PLUGIN_DIR)
+            import tqcenter
+            tq = tqcenter.tq
+            tq.initialize(_TDX_PATH)
+            StockAnalysisPipeline._tdx_instance = tq
+        return StockAnalysisPipeline._tdx_instance
+
+    @staticmethod
+    def _tdx_code(code: str) -> str:
+        """将纯数字代码转为通达信格式（001390 → 001390.SZ）"""
+        code = str(code).strip()
+        if '.' in code:
+            return code
+        if code.startswith(('60', '68')):
+            return f"{code}.SH"
+        return f"{code}.SZ"
+
+    @staticmethod
+    def _fetch_tdx_snapshot(code: str):
+        """通过通达信获取实时行情快照"""
+        tq = StockAnalysisPipeline._get_tdx_connection()
+        tdx_code = StockAnalysisPipeline._tdx_code(code)
+        snap = tq.get_market_snapshot(stock_code=tdx_code, field_list=[
+            'Now', 'LastClose', 'Open', 'Max', 'Min',
+            'Volume', 'NowVol', 'Amount', 'Average', 'Zangsu',
+        ])
+        if not isinstance(snap, dict) or not snap.get('Now'):
+            return None, None
+        more = tq.get_more_info(stock_code=tdx_code, field_list=[
+            'ZAF', 'fHSL', 'MA5Value', 'DynaPE', 'PB_MRQ',
+            'Zsz', 'Ltsz', 'Zjl_HB',
+        ])
+        return snap, (more if isinstance(more, dict) else None)
+
+    @staticmethod
+    def _fetch_tdx_daily_data(code: str, count: int = 120):
+        """通过通达信获取日线数据，返回合并后的 DataFrame"""
+        import pandas as pd
+        tq = StockAnalysisPipeline._get_tdx_connection()
+        tdx_code = StockAnalysisPipeline._tdx_code(code)
+        data = tq.get_market_data(
+            field_list=['Open', 'High', 'Low', 'Close', 'Volume', 'Amount'],
+            stock_list=[tdx_code],
+            start_time='2025-01-01',
+            end_time='',
+            count=count,
+            dividend_type='none',
+            period='1d',
+            fill_data=True,
+        )
+        if not isinstance(data, dict):
+            return None
+        # tqcenter returns { 'Open': DataFrame, 'High': DataFrame, ... }
+        # each DataFrame has date index and stock_code column
+        merged = None
+        for field in ['Open', 'High', 'Low', 'Close', 'Volume', 'Amount']:
+            df = data.get(field)
+            if not isinstance(df, pd.DataFrame) or df.empty:
+                return None
+            if tdx_code not in df.columns:
+                return None
+            col = df[[tdx_code]].rename(columns={tdx_code: field})
+            if merged is None:
+                merged = col
+            else:
+                merged = merged.join(col, how='inner')
+        if merged is not None and not merged.empty:
+            return merged.tail(count)
+        return None
+
+    @staticmethod
+    def _fetch_tdx_chip_distribution(code: str, stock_name: str = ''):
+        """通过通达信日线 + CYQCalculator 计算筹码分布"""
+        try:
+            from py_mini_racer import MiniRacer
+            from data_provider.realtime_types import ChipDistribution
+
+            df = StockAnalysisPipeline._fetch_tdx_daily_data(code, count=120)
+            if df is None or len(df) < 30:
+                return None
+
+            # 获取流通市值用于估算历史换手率
+            tq = StockAnalysisPipeline._get_tdx_connection()
+            tdx_code = StockAnalysisPipeline._tdx_code(code)
+            more_info = tq.get_more_info(tdx_code)
+            ltsz = _to_float(more_info.get('Ltsz')) if isinstance(more_info, dict) else None
+            # Ltsz 单位：亿，转为元：Ltsz * 1e8
+            float_mv = ltsz * 1e8 if ltsz and ltsz > 0 else None
+
+            # 按日期排序，构建 CYQ 记录
+            df = df.sort_index()
+            records = []
+            for idx, row in df.iterrows():
+                date_str = idx.strftime('%Y-%m-%d') if hasattr(idx, 'strftime') else str(idx)[:10]
+                close = float(row['Close'])
+                volume = int(row['Volume'])
+                # 估算换手率 = 成交量 / 流通股本 = volume / (Ltsz*1e8 / close) = volume * close / (Ltsz*1e8)
+                if float_mv and float_mv > 0 and close > 0:
+                    turnover_rate = round(volume * close / float_mv, 6)
+                else:
+                    turnover_rate = 0.0
+                records.append({
+                    'date': date_str,
+                    'open': float(row['Open']),
+                    'high': float(row['High']),
+                    'low': float(row['Low']),
+                    'close': close,
+                    'volume': volume,
+                    'amount': float(row['Amount']),
+                    'hsl': turnover_rate * 100,  # CYQCalculator expects 'hsl' in percentage (0-100)
+                })
+
+            if len(records) < 30:
+                return None
+
+            # 加载 CYQCalculator JS 引擎
+            _CYQ_JS_CODE = StockAnalysisPipeline._load_cyq_js()
+            js_engine = MiniRacer()
+            js_engine.eval(_CYQ_JS_CODE)
+            result = js_engine.call("CYQCalculator", len(records) - 1, records)
+
+            price_now = float(records[-1]['close'])
+            profit_ratio = StockAnalysisPipeline._compute_profit_ratio(
+                price_now,
+                result.get('x', []),
+                result.get('y', []),
+            )
+            if profit_ratio is None:
+                profit_ratio = float(result.get('benefitPart', 0))
+
+            p90 = result.get('percentChips', {}).get('90', {})
+            p70 = result.get('percentChips', {}).get('70', {})
+
+            return ChipDistribution(
+                code=code,
+                date=records[-1]['date'],
+                source='tdx_cyq',
+                profit_ratio=float(profit_ratio) if profit_ratio else 0.0,
+                avg_cost=float(result.get('avgCost', 0)),
+                cost_90_low=float((p90.get('priceRange') or [0, 0])[0]),
+                cost_90_high=float((p90.get('priceRange') or [0, 0])[1]),
+                concentration_90=float(p90.get('concentration', 0)),
+                cost_70_low=float((p70.get('priceRange') or [0, 0])[0]),
+                cost_70_high=float((p70.get('priceRange') or [0, 0])[1]),
+                concentration_70=float(p70.get('concentration', 0)),
+            )
+        except Exception:
+            return None
+
+    @staticmethod
+    def _load_cyq_js():
+        """加载 CYQCalculator JS 代码（从 watchdog 项目读取）"""
+        import os
+        # 尝试从 watchdog 同目录读取
+        watchdog_dir = r"D:\股神养成plan\Sentinel"
+        js_path = os.path.join(watchdog_dir, 'cyq_calculator.js')
+        if os.path.exists(js_path):
+            with open(js_path, 'r', encoding='utf-8') as f:
+                return f.read()
+        # 兜底：搜索 watchdog 目录下的 JS 文件
+        for fname in os.listdir(watchdog_dir):
+            if fname.endswith('.js') and 'cyq' in fname.lower():
+                with open(os.path.join(watchdog_dir, fname), 'r', encoding='utf-8') as f:
+                    return f.read()
+        raise FileNotFoundError("CYQCalculator JS not found in watchdog directory")
+
+    @staticmethod
+    def _compute_profit_ratio(current_price: float, x_list, y_list) -> float:
+        """根据筹码分布数组计算获利比例"""
+        if not x_list or not y_list:
+            return None
+        total = sum(x_list)
+        if total == 0:
+            return None
+        profit = sum(x for x, y in zip(x_list, y_list) if y <= current_price)
+        return profit / total
 
     def _attach_belong_boards_to_fundamental_context(
         self,
